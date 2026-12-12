@@ -1,0 +1,229 @@
+---
+title: Teacher-Course Permissions with Postgres RLS, Prisma, and GraphQL Yoga
+authors: taylorreece
+tags: [bubblecheck]
+description: How to set up a permissions system using Postgres RLS, Prisma and GraphQL Yoga
+---
+
+Holy cow, I let this project sit a while.
+I'm back at it, and learned a ton about Postgres Row Level Security and how to integrate it with an ORM like Prisma and API server like GraphQL Yoga.
+
+## The problem
+
+tl;dr - I'm building a tool for teachers. The domain looks simple, but the permissions are not:
+
+- A teacher can have many **courses**, and a course can have many **teachers**.
+- For each course/teacher pair, the teacher is an `owner`, `editor`, or `viewer`.
+- **Child resources** (exams, sections, student exams) inherit permissions from their course.
+
+I could check these rules in every GraphQL resolver. One forgotten `if` would then become a data leak. Instead I put the rules in Postgres with **Row Level Security (RLS)**. The database enforces them, so the application can't forget.
+
+This post covers the three pieces that make that work, and one performance trap that matters a lot at scale.
+
+## The shape of the data
+
+```
+users ──< course_members >── courses ──< exams ──< student_exams
+              (role)                 └──< sections
+```
+
+`course_members` is the join table. It holds a `role` column of the enum type `CourseMemberRole` (`owner | editor | viewer`). Every permission question comes down to: _does this user have a row in `course_members` for this course, with a suitable role?_
+
+## Piece 1: A non-privileged role
+
+Postgres table owners and superusers bypass RLS. The first thing the migration does is create a plain `bubblecheck_user` role and grant it only table-level DML:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bubblecheck_user;
+```
+
+The API connects as this role. Because it owns nothing, every query it runs goes through the policies.
+
+## Piece 2: Telling Postgres who the user is
+
+Postgres doesn't know about your app's users. The standard trick is a transaction-local setting. At the start of each request's transaction, the app does:
+
+```ts
+export function withUser<T>(
+  userId: string,
+  callback: (tx: PostgresTransactionContext<Contract>) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.query(
+      db.raw.sql`SELECT set_config('app.user_id', ${userId}, true)`
+        .returnsRow({ set_config: "pg/text@1" })
+        .build(),
+    );
+    return callback(tx);
+  });
+}
+```
+
+The third argument, `true`, means _local to this transaction_. The setting disappears at commit or rollback, so one request's identity can't leak into another request on a pooled connection. That is the property that makes this safe.
+
+On the SQL side, a tiny helper reads it back:
+
+```sql
+CREATE FUNCTION public.app_user_id() RETURNS varchar(26)
+LANGUAGE sql STABLE AS $$
+  SELECT NULLIF(current_setting('app.user_id', TRUE), '');
+$$;
+```
+
+The `NULLIF` and the `TRUE` ("missing is OK") argument mean a request with no user yields `NULL` instead of an error. Every policy compares against `NULL` and so denies access.
+
+## Piece 3: A GraphQL Yoga plugin so no resolver can forget
+
+`withUser` is only useful if every request goes through it. A custom Yoga plugin wraps GraphQL _execution_ in that transaction, and hands the transaction to resolvers as `context.db`:
+
+```ts
+export function useRlsTransaction(): Plugin<
+  PluginContext,
+  ServerContext,
+  UserContext
+> {
+  return {
+    onExecute({ executeFn, setExecuteFn }) {
+      setExecuteFn((executionArgs) => {
+        const user = executionArgs.contextValue.user;
+        return withUser(user.id, async (tx) =>
+          executeFn({
+            ...executionArgs,
+            contextValue: { ...executionArgs.contextValue, db: tx },
+          }),
+        );
+      });
+    },
+  };
+}
+```
+
+`onExecute` / `setExecuteFn` let the plugin replace the executor. Authentication runs first and puts `user` in the context. The plugin then opens a transaction, sets `app.user_id`, and runs the whole operation inside it. Query fields share the transaction, and a mutation's writes commit or roll back together.
+
+The resolvers end up with no permission logic at all. This is the whole `courses` query:
+
+```ts
+courses: async (_parent, _args, { db }) => {
+  const courses: Course[] = [];
+  for await (const course of db.orm.public.Course.all()) {
+    courses.push(course);
+  }
+  return courses;
+},
+```
+
+It looks like "give me every course". Postgres applies the policy and returns only the rows the current user can see. Resolvers never receive a `db` handle that isn't scoped to the user, so a resolver can't query without the permission filter.
+
+(Prisma 8's Postgres client exposes the transaction as `tx`, and I use its ORM and raw-SQL APIs on that same handle. `set_config` and the queries that follow run on the same connection and the same transaction, which is what makes the setting visible to the policies.)
+
+## The policies, and the performance trap
+
+The obvious way to write "a user can see a course if they're a member" is a per-row function call:
+
+```sql
+-- Correct, but dangerous at scale
+CREATE POLICY courses_select_member ON courses
+  FOR SELECT USING (is_course_member(id));
+```
+
+where `is_course_member(id)` checks `course_members` for `(course_id = id AND user_id = app_user_id())`.
+
+This is correct, and it is a trap. Postgres evaluates a policy `USING` expression as a filter on each candidate row. With a `STABLE`/`SECURITY DEFINER` function in there, the planner generally can't turn it into a join or an index lookup. For `SELECT id, name FROM courses` it scans the table and calls the function once per course. With millions of courses in the database and a teacher who belongs to eight of them, that is millions of permission checks to return eight rows.
+
+The fix is to turn the question around. Ask once for **the set of courses this user can access**, then let Postgres match courses against that set:
+
+```sql
+CREATE FUNCTION public.current_user_course_ids()
+RETURNS SETOF char(26)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = ''
+AS $$
+  SELECT cm.course_id
+  FROM public.course_members AS cm
+  WHERE cm.user_id = public.app_user_id()::char(26);
+$$;
+
+CREATE POLICY courses_select_member ON courses
+  FOR SELECT USING (
+    id IN (SELECT public.current_user_course_ids())
+  );
+```
+
+Now the work is proportional to **the user's memberships, not the size of the `courses` table**:
+
+1. The subquery runs against `course_members`, which can use an index on `user_id`. It yields the user's few course ids.
+2. Postgres matches those ids against `courses` by primary key, instead of testing every course row.
+
+So `courses { id name }` costs roughly "find my memberships, then fetch those rows", however many courses exist.
+
+A few details matter here:
+
+- **`SECURITY DEFINER`** lets the helper read `course_members` without being filtered by that table's own RLS policy. Without it, evaluating the `courses` policy would recursively trigger the `course_members` policy.
+- **`SET search_path = ''`** on every `SECURITY DEFINER` function is non-negotiable. It stops a caller from shadowing `public` objects and hijacking a privileged function. That is why the bodies use fully qualified `public.` names.
+- **Keep the subquery uncorrelated.** It doesn't reference the outer row, so Postgres can evaluate it once and reuse the result. A correlated version loses that benefit. I haven't dug into every plan shape, so check yours with `EXPLAIN (ANALYZE)` rather than trusting my summary.
+
+## Child resources inherit from the course
+
+Exams, sections, and student exams don't need their own membership table. Their policies just point at the parent course. `exams` has a `course_id`, so reads reuse the same set-based trick:
+
+```sql
+CREATE POLICY exams_select_member ON exams
+  FOR SELECT USING (course_id IN (SELECT public.current_user_course_ids()));
+```
+
+Fetching exams for a user is the same cheap shape: find the user's course ids once, then find exams whose `course_id` is in that set.
+
+Writes are different. They are per-row by nature: you insert or update one row and check one course. So for write policies, a per-course helper is the right tool:
+
+```sql
+-- INSERT / UPDATE on exams: owners and editors only
+WITH CHECK (can_edit_course(course_id))
+USING      (can_edit_course(course_id))
+```
+
+`can_edit_course`, `is_course_owner`, and `is_course_member` are all thin wrappers around one function, `course_has_any_role(course_id, allowed_roles[])`. The role logic lives in one place. The mapping from roles to abilities is easy to see:
+
+| Action                        | Roles allowed         |
+| ----------------------------- | --------------------- |
+| Read a course or its children | owner, editor, viewer |
+| Edit a course or its children | owner, editor         |
+| Manage members                | owner                 |
+
+Reads use the set-based form and writes use the per-row form. The split is deliberate: reads fan out over many rows, writes touch one.
+
+## Creating a course: the bootstrapping problem
+
+If only members can see a course, and membership is a row in `course_members`, who becomes the first member of a brand-new course? A trigger solves it. It adds the creator as `owner` in the same transaction as the insert:
+
+```sql
+CREATE TRIGGER courses_add_creator_as_owner
+BEFORE INSERT ON public.courses
+FOR EACH ROW EXECUTE FUNCTION public.add_course_creator_as_owner();
+```
+
+It runs as `SECURITY DEFINER` (the `course_members` insert policy requires an existing owner, which doesn't exist yet) and raises an exception if `app.user_id` is unset. The `createCourse` resolver is a plain `Course.create({ name })`, and the database does the rest.
+
+## What I like about this design
+
+- **Enforcement is in one place.** New resolvers, background scripts, and future endpoints get the same rules as long as they use a user-scoped transaction.
+- **Fail closed.** No user means `NULL` means no rows, not all rows.
+- **The resolvers stay boring.** They contain no authorization code, so there is nothing to forget.
+- **It scales with the user, not the dataset.** Reads are driven by the user's memberships, which are a handful of rows, rather than by the size of the table being protected.
+
+## Things to watch out for
+
+- **Connection role.** Run the app as a role that is neither superuser nor table owner, or RLS is silently skipped. This is the easiest thing to get wrong.
+- **RLS is a filter, not an error.** A `viewer` who tries to update a course doesn't get "permission denied". The update matches zero rows. Handle "not found" results deliberately (my `updateCourse` resolver throws if the update returns nothing).
+- **Test with real roles.** Write tests that connect as the restricted role with `app.user_id` set, and assert that a user cannot see or change another user's courses.
+- **Index `course_members`.** The whole approach leans on fast lookups by `user_id` (and by `course_id`), so make sure both are indexed.
+
+## Wrapping up
+
+The recipe is short:
+
+1. Connect as a role that can't bypass RLS.
+2. Set `app.user_id` with `set_config(..., true)` at the start of each transaction.
+3. Use a GraphQL Yoga plugin to guarantee every operation runs inside that transaction.
+4. Write read policies as `id IN (SELECT user's allowed ids)`, not as a function call per row.
+5. Let child resources inherit through their parent course.
+
+The fourth step is the one that lets the design scale to millions of courses while a user's `courses { id name }` query stays cheap.
