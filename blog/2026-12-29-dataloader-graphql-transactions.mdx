@@ -1,0 +1,96 @@
+---
+title: Batching GraphQL Resolvers with DataLoader
+authors: taylorreece
+tags: [bubblecheck]
+description: Avoiding concurrent queries inside a Postgres transaction by batching with DataLoader
+---
+
+A GraphQL server resolves fields in parallel. My API runs every request inside a single database transaction for a couple of reasons:
+
+1. I'm using [RLS](./2026-12-12-rls-permissions-prisma-graphql-yoga.mdx) to secure records in my database
+2. I want the entire request to roll back on error
+
+That means a single `pg` client. That combination triggers this warning:
+
+```
+DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0.
+```
+
+In `pg@9.0`, running concurrent queries on one client goes away. I need to fix this before it becomes an error.
+
+## The problem
+
+Take a list of student exams, each with a `user` and a `course`:
+
+```ts
+user: ({ user_id }, _args, { bcClient }) => bcClient.user.getUserById(user_id),
+course: ({ course_id }, _args, { bcClient }) => bcClient.course.getCourseById(course_id),
+```
+
+If I request a whole bunch of users or courses, every row fires its own query, all at once, on the same client.
+That's an N+1 problem and a concurrency problem in one.
+
+## The fix: DataLoader
+
+[DataLoader](https://github.com/graphql/dataloader) collects every `load(id)` call made in the same tick and hands them to a batch function as one array of IDs. One query, many answers.
+
+First, a repository method that fetches many rows:
+
+```ts
+async getUsersByIds(ids: readonly string[]): Promise<User[]> {
+  const result = await this.db.query(
+    'SELECT id, name, email, "emailVerified", "createdAt", "updatedAt" FROM public.user WHERE id = ANY($1)',
+    [ids],
+  );
+  return result.rows;
+}
+```
+
+DataLoader needs results back in the same order as the requested IDs, so a small helper maps rows back to keys:
+
+```ts
+function byId<T extends { id: string }>(
+  ids: readonly string[],
+  rows: T[],
+  label: string,
+) {
+  const map = new Map(rows.map((row) => [row.id, row]));
+  return ids.map(
+    (id) => map.get(id) ?? new Error(`${label} with ID ${id} not found`),
+  );
+}
+
+export function createLoaders(bcClient: BubblecheckDatabaseClient) {
+  return {
+    user: new DataLoader<string, User>(async (ids) =>
+      byId(ids, await bcClient.user.getUsersByIds(ids), "User"),
+    ),
+    course: new DataLoader<string, Course>(async (ids) =>
+      byId(ids, await bcClient.course.getCoursesByIds(ids), "Course"),
+    ),
+  };
+}
+```
+
+## Wiring it up
+
+The loaders are created per request, right next to the transaction's client, so they never outlive the transaction (and never share a cache between users):
+
+```ts
+contextValue: {
+  ...executionArgs.contextValue,
+  bcClient,
+  databaseLoaders: createLoaders(bcClient),
+},
+```
+
+The resolvers barely change:
+
+```ts
+user: ({ user_id }, _args, { databaseLoaders }) => databaseLoaders.user.load(user_id),
+course: ({ course_id }, _args, { databaseLoaders }) => databaseLoaders.course.load(course_id),
+```
+
+## Result
+
+The resolvers look almost identical, but a list of 50 exams now costs maybe two queries instead of 100, and nothing runs concurrently on the transaction's client. Any future N+1 field just needs a `getXByIds` method and one more entry in `createLoaders`.
